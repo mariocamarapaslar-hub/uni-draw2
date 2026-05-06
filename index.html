@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Canvas Tool</title>
+  <style>
+    body { font-family: sans-serif; }
+
+    canvas {
+      border: 1px solid #ccc;
+      display:block;
+      margin-top:10px;
+
+      /* ✅ Carbon fiber background */
+      background:
+        repeating-linear-gradient(45deg, #2b2b2b 0 2px, #1f1f1f 2px 4px),
+        repeating-linear-gradient(-45deg, #2b2b2b 0 2px, #1f1f1f 2px 4px);
+      background-blend-mode: overlay;
+    }
+
+    button, input { margin: 4px; }
+  </style>
+</head>
+<body>
+
+<!-- CONTROLS -->
+<button id="drawMode">Draw</button>
+<button id="imageMode">Image</button>
+<button id="eraserMode">Eraser</button>
+
+<button id="increase">+</button>
+<button id="decrease">-</button>
+
+<input type="color" id="colorPicker" value="#000000">
+<input type="file" id="imgUpload">
+
+<div>Mode: <span id="modeText"></span></div>
+<div>Help: <span id="helpText"></span></div>
+<div>Size: <span id="sizeText"></span></div>
+
+<canvas id="c"></canvas>
+
+<script>
+// ---------------- DOM ----------------
+const canvas = document.getElementById('c')
+const ctx = canvas.getContext('2d')
+
+const increase = document.getElementById('increase')
+const decrease = document.getElementById('decrease')
+const colorPicker = document.getElementById('colorPicker')
+
+const drawMode = document.getElementById('drawMode')
+const imageMode = document.getElementById('imageMode')
+const eraserMode = document.getElementById('eraserMode')
+
+const imgUpload = document.getElementById('imgUpload')
+
+const modeText = document.getElementById('modeText')
+const helpText = document.getElementById('helpText')
+const sizeText = document.getElementById('sizeText')
+
+// ---------------- CANVAS ----------------
+canvas.width = 1000
+canvas.height = 1200
+
+// ---------------- STATE ----------------
+let activePanel = null
+let hoveredPanel = null
+
+let mode = 'draw'
+let tool = 'pen'
+
+let currentColor = '#000000'
+let penSize = 4
+
+let drawing = false
+let currentStroke = null
+
+let selectedLayer = null
+let dragging = false
+let offsetX = 0
+let offsetY = 0
+
+let history = []
+let redoStack = []
+
+// CAMERA
+let scale = 1
+let offset = {x:0, y:0}
+let mouse = {x:0, y:0}
+
+// ---------------- PANELS ----------------
+const panels = [
+  { name:'frontTop', points:[{x:100,y:100},{x:300,y:100},{x:350,y:220},{x:320,y:420},{x:280,y:550},{x:120,y:550},{x:80,y:420},{x:50,y:220}], layers:[] },
+  { name:'frontBottom', points:[{x:120,y:550},{x:280,y:550},{x:320,y:800},{x:220,y:800},{x:210,y:700},{x:190,y:700},{x:180,y:800},{x:140,y:800},{x:80,y:800}], layers:[] },
+  { name:'backTop', points:[{x:500,y:100},{x:700,y:100},{x:740,y:220},{x:720,y:420},{x:680,y:550},{x:520,y:550},{x:480,y:420},{x:460,y:220}], layers:[] },
+  { name:'backBottom', points:[{x:520,y:550},{x:680,y:550},{x:720,y:800},{x:620,y:800},{x:610,y:700},{x:590,y:700},{x:590,y:800},{x:540,y:800},{x:480,y:800}], layers:[] },
+  { name:'side', points:[{x:850,y:120},{x:920,y:120},{x:950,y:300},{x:940,y:700},{x:900,y:800},{x:860,y:800},{x:830,y:700},{x:820,y:300}], layers:[] }
+]
+
+// ---------------- UI ----------------
+function updateUI(){
+  modeText.innerText =
+    mode === 'image' ? 'Image' :
+    tool === 'eraser' ? 'Eraser' : 'Draw'
+
+  helpText.innerText =
+    mode === 'image'
+      ? 'Upload → lasso crop → place'
+      : 'Draw inside panels'
+
+  updateSizeUI()
+}
+
+function updateSizeUI(){
+  let size = penSize
+  if (mode === 'image' && selectedLayer?.type === 'image') {
+    size = Math.round(selectedLayer.w)
+  }
+  sizeText.innerText = size
+}
+
+// ---------------- SIZE BUTTONS ----------------
+increase.onclick = () => {
+  if (mode === 'draw') penSize = Math.min(100, penSize + 1)
+
+  if (mode === 'image' && selectedLayer?.type === 'image') {
+    saveState()
+    resizeImageLayer(selectedLayer, 1.05)
+  }
+
+  draw()
+}
+
+decrease.onclick = () => {
+  if (mode === 'draw') penSize = Math.max(1, penSize - 1)
+
+  if (mode === 'image' && selectedLayer?.type === 'image') {
+    saveState()
+    resizeImageLayer(selectedLayer, 0.95)
+  }
+
+  draw()
+}
+
+function resizeImageLayer(layer, factor) {
+  const cx = layer.x + layer.w / 2
+  const cy = layer.y + layer.h / 2
+
+  layer.w *= factor
+  layer.h *= factor
+
+  layer.x = cx - layer.w / 2
+  layer.y = cy - layer.h / 2
+}
+
+// ---------------- COLOR ----------------
+colorPicker.oninput = e => currentColor = e.target.value
+
+// ---------------- MODES ----------------
+drawMode.onclick = () => {
+  mode='draw'
+  tool='pen'
+  selectedLayer=null
+  dragging=false
+  updateUI()
+}
+
+imageMode.onclick = () => {
+  mode='image'
+  dragging=false
+  selectedLayer=null
+  updateUI()
+}
+
+eraserMode.onclick = () => {
+  mode='draw'
+  tool='eraser'
+  selectedLayer=null
+  dragging=false
+  updateUI()
+}
+
+// ---------------- ZOOM ----------------
+window.addEventListener('keydown', e => {
+  if (e.key === '+' || e.key === '=') zoomAtMouse(1.1)
+  if (e.key === '-') zoomAtMouse(0.9)
+  if (e.ctrlKey && e.key === 'z') undo()
+})
+
+function zoomAtMouse(factor){
+  const prevScale = scale
+  scale *= factor
+  scale = Math.max(0.5, Math.min(3, scale))
+
+  offset.x = mouse.x - (mouse.x - offset.x) * (scale / prevScale)
+  offset.y = mouse.y - (mouse.y - offset.y) * (scale / prevScale)
+
+  draw()
+}
+
+// ---------------- IMAGE CROPPER ----------------
+function openCropper(img, callback){
+  const overlay = document.createElement('div')
+  overlay.style = `
+    position:fixed; inset:0; background:rgba(0,0,0,.85);
+    display:flex; align-items:center; justify-content:center;
+    z-index:999;
+  `
+
+  const cropCanvas = document.createElement('canvas')
+  const cropCtx = cropCanvas.getContext('2d')
+
+  cropCanvas.width = img.width
+  cropCanvas.height = img.height
+
+  overlay.appendChild(cropCanvas)
+  document.body.appendChild(overlay)
+
+  cropCtx.drawImage(img,0,0)
+
+  let path = []
+  let drawingLasso = false
+
+  cropCanvas.onmousedown = e => {
+    drawingLasso = true
+    path = []
+    addPoint(e)
+  }
+
+  cropCanvas.onmousemove = e => {
+    if (!drawingLasso) return
+    addPoint(e)
+    redraw()
+  }
+
+  cropCanvas.onmouseup = () => drawingLasso = false
+
+  function addPoint(e){
+    const rect = cropCanvas.getBoundingClientRect()
+    path.push({ x: e.clientX - rect.left, y: e.clientY - rect.top })
+  }
+
+  function redraw(){
+    cropCtx.clearRect(0,0,cropCanvas.width,cropCanvas.height)
+    cropCtx.drawImage(img,0,0)
+
+    if (path.length < 2) return
+
+    cropCtx.beginPath()
+    cropCtx.moveTo(path[0].x,path[0].y)
+    path.forEach(p=>cropCtx.lineTo(p.x,p.y))
+    cropCtx.closePath()
+
+    cropCtx.strokeStyle = 'red'
+    cropCtx.stroke()
+  }
+
+  window.addEventListener('keydown', function confirm(e){
+    if (e.key !== 'Enter') return
+    window.removeEventListener('keydown', confirm)
+
+    const temp = document.createElement('canvas')
+    temp.width = cropCanvas.width
+    temp.height = cropCanvas.height
+    const tctx = temp.getContext('2d')
+
+    tctx.save()
+    tctx.beginPath()
+    tctx.moveTo(path[0].x,path[0].y)
+    path.forEach(p=>tctx.lineTo(p.x,p.y))
+    tctx.closePath()
+    tctx.clip()
+    tctx.drawImage(img,0,0)
+    tctx.restore()
+
+    const croppedImg = new Image()
+    croppedImg.onload = () => callback(croppedImg)
+    croppedImg.src = temp.toDataURL()
+
+    overlay.remove()
+  })
+}
+
+// ---------------- IMAGE UPLOAD ----------------
+imgUpload.onchange = e => {
+  const file = e.target.files[0]
+  if (!file || !activePanel) return
+
+  const reader = new FileReader()
+  reader.onload = ev => {
+    const img = new Image()
+    img.onload = () => {
+
+      openCropper(img, cropped => {
+        const bounds = getPanelBounds(activePanel)
+
+        const fitScale = Math.min(
+          bounds.w / cropped.width,
+          bounds.h / cropped.height
+        ) * 0.8
+
+        activePanel.layers.push({
+          type:'image',
+          img: cropped,
+          x: bounds.x + bounds.w/2 - (cropped.width*fitScale)/2,
+          y: bounds.y + bounds.h/2 - (cropped.height*fitScale)/2,
+          w: cropped.width * fitScale,
+          h: cropped.height * fitScale
+        })
+
+        draw()
+      })
+    }
+    img.src = ev.target.result
+  }
+  reader.readAsDataURL(file)
+}
+
+// ---------------- UNDO ----------------
+function saveState(){
+  history.push(JSON.stringify(panels))
+  redoStack = []
+}
+
+function undo(){
+  if (!history.length) return
+  const prev = history.pop()
+  panels.forEach((p,i)=>p.layers = JSON.parse(prev)[i].layers)
+  draw()
+}
+
+// ---------------- MOUSE ----------------
+canvas.onmousedown = e => {
+  const x = (e.offsetX - offset.x) / scale
+  const y = (e.offsetY - offset.y) / scale
+
+  const panel = panels.find(p=>pointInPolygon(x,y,p.points))
+  if (!panel) return
+
+  activePanel = panel
+
+  if (mode === 'image') {
+    selectedLayer = null
+    for (let i = panel.layers.length - 1; i >= 0; i--) {
+      const l = panel.layers[i]
+      if (l.type === 'image') {
+        if (x>=l.x && x<=l.x+l.w && y>=l.y && y<=l.y+l.h){
+          selectedLayer = l
+          dragging = true
+          offsetX = x-l.x
+          offsetY = y-l.y
+          return
+        }
+      }
+    }
+    return
+  }
+
+  selectedLayer = null
+  if (mode !== 'draw') return
+
+  saveState()
+
+  drawing = true
+  currentStroke = {type:'stroke', tool, color:currentColor, size: penSize, points:[]}
+  panel.layers.push(currentStroke)
+  currentStroke.points.push({x,y})
+}
+
+canvas.onmousemove = e => {
+  mouse.x = e.offsetX
+  mouse.y = e.offsetY
+
+  const x = (e.offsetX - offset.x) / scale
+  const y = (e.offsetY - offset.y) / scale
+
+  hoveredPanel = panels.find(p=>pointInPolygon(x,y,p.points))
+
+  if (mode === 'image' && dragging && selectedLayer){
+    selectedLayer.x = x - offsetX
+    selectedLayer.y = y - offsetY
+    draw()
+    return
+  }
+
+  if (!drawing) {
+    draw()
+    return
+  }
+
+  currentStroke.points.push({x,y})
+  draw()
+}
+
+canvas.onmouseup = () => {
+  drawing = false
+  dragging = false
+}
+
+// ---------------- DRAW (UPDATED) ----------------
+function draw(){
+  ctx.setTransform(1,0,0,1,0,0)
+  ctx.clearRect(0,0,canvas.width,canvas.height)
+
+  ctx.setTransform(scale,0,0,scale,offset.x,offset.y)
+
+  panels.forEach(panel=>{
+    ctx.save()
+
+    // 👉 PATH
+    ctx.beginPath()
+    ctx.moveTo(panel.points[0].x,panel.points[0].y)
+    panel.points.forEach(p=>ctx.lineTo(p.x,p.y))
+    ctx.closePath()
+
+    // 👉 WHITE BACKGROUND
+    ctx.fillStyle = 'white'
+    ctx.fill()
+
+    // 👉 BORDER
+    ctx.strokeStyle =
+      panel === activePanel ? 'orange' :
+      panel === hoveredPanel ? 'blue' :
+      'black'
+
+    ctx.stroke()
+
+    // 👉 CLIP
+    ctx.clip()
+
+    panel.layers.forEach(l=>{
+      if (l.type==='image'){
+        ctx.drawImage(l.img,l.x,l.y,l.w,l.h)
+        if (l===selectedLayer){
+          ctx.strokeStyle='red'
+          ctx.strokeRect(l.x,l.y,l.w,l.h)
+        }
+      }
+
+      if (l.type==='stroke'){
+        const pts = l.points
+        if (pts.length < 2) return
+
+        ctx.beginPath()
+        ctx.moveTo(pts[0].x, pts[0].y)
+
+        for (let i = 1; i < pts.length - 1; i++) {
+          const curr = pts[i]
+          const next = pts[i+1]
+          ctx.quadraticCurveTo(curr.x,curr.y,(curr.x+next.x)/2,(curr.y+next.y)/2)
+        }
+
+        const last = pts[pts.length-1]
+        ctx.lineTo(last.x,last.y)
+
+        ctx.lineWidth = l.tool==='eraser'?l.size*2:l.size
+        ctx.lineCap='round'
+        ctx.lineJoin='round'
+
+        if (l.tool==='eraser'){
+          ctx.globalCompositeOperation='destination-out'
+        } else {
+          ctx.globalCompositeOperation='source-over'
+          ctx.strokeStyle=l.color
+        }
+
+        ctx.stroke()
+      }
+    })
+
+    ctx.restore()
+  })
+
+  updateSizeUI()
+}
+
+// ---------------- UTIL ----------------
+function pointInPolygon(x,y,pts){
+  let inside=false
+  for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+    const xi=pts[i].x, yi=pts[i].y
+    const xj=pts[j].x, yj=pts[j].y
+    const hit=((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi)
+    if(hit) inside=!inside
+  }
+  return inside
+}
+
+function getPanelBounds(panel){
+  let xs = panel.points.map(p=>p.x)
+  let ys = panel.points.map(p=>p.y)
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    w: Math.max(...xs)-Math.min(...xs),
+    h: Math.max(...ys)-Math.min(...ys)
+  }
+}
+
+updateUI()
+draw()
+</script>
+
+</body>
+</html>
